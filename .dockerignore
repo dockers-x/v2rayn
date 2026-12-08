@@ -1,0 +1,6 @@
+.git
+.github
+.workflows
+*.md
+LICENSE
+docker-compose.yml

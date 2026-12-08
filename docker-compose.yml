@@ -1,0 +1,23 @@
+services:
+  v2rayn:
+    image: ghcr.io/dockers-x/v2rayn:latest
+    container_name: v2rayn
+    restart: unless-stopped
+    environment:
+      # Required: the container refuses to start without a management key.
+      V2RAYN_WEB_API_KEY: ${V2RAYN_WEB_API_KEY:?set V2RAYN_WEB_API_KEY in .env, e.g. openssl rand -hex 32}
+      # Origins allowed to call the API from a browser (the public WebUI).
+      V2RAYN_WEB_ALLOWED_ORIGINS: ${V2RAYN_WEB_ALLOWED_ORIGINS:-https://nozilla-x.github.io}
+    ports:
+      # Bound to loopback on the host, matching the upstream compose example.
+      # Change 127.0.0.1 to 0.0.0.0 only if you really want LAN access.
+      - "127.0.0.1:${V2RAYN_WEB_PORT:-5080}:5080/tcp"
+      - "127.0.0.1:${V2RAYN_PROXY_PORT:-10808}:10808/tcp"
+      - "127.0.0.1:${V2RAYN_PROXY_PORT:-10808}:10808/udp"
+    volumes:
+      # Add :z to the volume mount when SELinux is enforcing.
+      - v2rayn-data:/data
+
+volumes:
+  v2rayn-data:
+    name: v2rayn-data

@@ -1,0 +1,331 @@
+name: Docker Build and Push
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - Dockerfile
+      - healthcheck.sh
+      - .github/workflows/docker-image.yml
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream v2rayN release tag (e.g. 8.0.3). Leave empty to use the newest release that ships WebAPI assets."
+        required: false
+        type: string
+  schedule:
+    # Every 6 hours: pick up new upstream releases automatically.
+    - cron: "41 */6 * * *"
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: docker-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: 2dust/v2rayN
+  DOCKERHUB_IMAGE: czyt/v2rayn
+  GHCR_IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  docker:
+    name: Build, verify and push Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Resolve upstream release
+        id: release
+        uses: actions/github-script@v7
+        env:
+          REQUESTED_TAG: ${{ github.event.inputs.tag }}
+        with:
+          retries: 3
+          script: |
+            const requested = (process.env.REQUESTED_TAG || '').trim();
+            const required = [
+              'v2rayN-linux-64-WebAPI.zip',
+              'v2rayN-linux-64-WebAPI.zip.sig',
+              'v2rayN-linux-arm64-WebAPI.zip',
+              'v2rayN-linux-arm64-WebAPI.zip.sig',
+              'v2rayN-public-key.asc',
+            ];
+
+            const complete = (release) =>
+              !release.draft &&
+              required.every((name) =>
+                release.assets.some(
+                  (asset) => asset.name === name && asset.state === 'uploaded' && asset.size > 0,
+                ),
+              );
+
+            let release;
+            if (requested) {
+              const tag = requested.replace(/^v/, '');
+              release = (await github.rest.repos.getReleaseByTag({
+                owner: '2dust',
+                repo: 'v2rayN',
+                tag,
+              })).data;
+              if (!complete(release)) {
+                throw new Error(`Release ${tag} does not ship the expected WebAPI assets`);
+              }
+            } else {
+              // The WebAPI series is published as prereleases, so releases/latest
+              // still points at the last 7.x release without any WebAPI asset.
+              const releases = await github.paginate(github.rest.repos.listReleases, {
+                owner: '2dust',
+                repo: 'v2rayN',
+                per_page: 30,
+              });
+              release = releases.find(complete);
+              if (!release) {
+                throw new Error('No upstream release with WebAPI assets found');
+              }
+            }
+
+            const version = release.tag_name.replace(/^v/, '');
+            core.setOutput('version', version);
+            core.setOutput('created', new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'));
+            core.info(`Resolved v2rayN ${version} (${release.html_url})`);
+
+      - name: Resolve registry targets
+        id: targets
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${DOCKERHUB_USERNAME}" && -n "${DOCKERHUB_TOKEN}" ]]; then
+            echo "push_dockerhub=true" >> "${GITHUB_OUTPUT}"
+            printf 'images<<EOF\n%s\n%s\nEOF\n' "${DOCKERHUB_IMAGE}" "${GHCR_IMAGE}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "Docker Hub secrets are not set; publishing to GHCR only." >&2
+            echo "push_dockerhub=false" >> "${GITHUB_OUTPUT}"
+            printf 'images<<EOF\n%s\nEOF\n' "${GHCR_IMAGE}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        if: steps.targets.outputs.push_dockerhub == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check whether the release image already exists
+        id: existing
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          PUSH_DOCKERHUB: ${{ steps.targets.outputs.push_dockerhub }}
+        run: |
+          set -euo pipefail
+          exists=true
+          if ! docker buildx imagetools inspect "${GHCR_IMAGE}:${VERSION}" >/dev/null 2>&1; then
+            exists=false
+          fi
+          if [[ "${PUSH_DOCKERHUB}" == "true" ]] \
+            && ! docker buildx imagetools inspect "${DOCKERHUB_IMAGE}:${VERSION}" >/dev/null 2>&1; then
+            exists=false
+          fi
+          echo "exists=${exists}" >> "${GITHUB_OUTPUT}"
+          echo "Release ${VERSION} already published: ${exists}"
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.targets.outputs.images }}
+          tags: |
+            type=raw,value=${{ steps.release.outputs.version }}
+            type=semver,pattern={{version}},value=${{ steps.release.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.version }}
+            type=semver,pattern={{major}},value=${{ steps.release.outputs.version }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.title=v2rayN WebAPI
+            org.opencontainers.image.description=Headless v2rayN WebAPI server, repackaged from the official signed upstream release
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.url=https://github.com/2dust/v2rayN/discussions/10438
+            org.opencontainers.image.vendor=${{ github.repository_owner }}
+            org.opencontainers.image.version=${{ steps.release.outputs.version }}
+            org.opencontainers.image.created=${{ steps.release.outputs.created }}
+            org.opencontainers.image.licenses=GPL-3.0
+
+      - name: Build linux/amd64 image for verification
+        if: steps.existing.outputs.exists != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: v2rayn-verify:local
+          build-args: |
+            V2RAYN_VERSION=${{ steps.release.outputs.version }}
+            BUILD_TIME=${{ steps.release.outputs.created }}
+            GIT_COMMIT=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test the image
+        if: steps.existing.outputs.exists != 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          echo "== binary reports the expected version =="
+          docker run --rm v2rayn-verify:local cat /app/v2rayN.WebAPI.build.json
+          docker run --rm v2rayn-verify:local cat /app/v2rayN.WebAPI.build.json \
+            | jq -e --arg v "${VERSION}" '.version == $v'
+
+          echo "== bundled cores are present and executable =="
+          for core in /app/bin/xray/xray /app/bin/sing_box/sing-box /app/bin/mihomo/mihomo; do
+            docker run --rm v2rayn-verify:local test -x "${core}"
+          done
+
+          echo "== the container refuses to start without a management key =="
+          if docker run --rm v2rayn-verify:local >/dev/null 2>&1; then
+            echo "Expected the container to fail without V2RAYN_WEB_API_KEY" >&2
+            exit 1
+          fi
+
+          echo "== API starts, health passes and auth is enforced =="
+          key="$(openssl rand -hex 32)"
+          volume="v2rayn-verify-${GITHUB_RUN_ID}"
+          container="$(docker run -d \
+            -e V2RAYN_WEB_API_KEY="${key}" \
+            -p 127.0.0.1::5080 \
+            -v "${volume}:/data" \
+            v2rayn-verify:local)"
+          trap 'docker rm -f "${container}" >/dev/null 2>&1 || true; docker volume rm "${volume}" >/dev/null 2>&1 || true' EXIT
+
+          address="http://$(docker port "${container}" 5080/tcp)"
+          ready=false
+          for _ in $(seq 1 40); do
+            if health="$(curl -fs --max-time 2 "${address}/api/health")" \
+              && jq -e '.status == "ok"' <<< "${health}" >/dev/null; then
+              ready=true
+              break
+            fi
+            if [[ "$(docker inspect --format '{{.State.Running}}' "${container}")" != true ]]; then
+              break
+            fi
+            sleep 1
+          done
+          if [[ "${ready}" != true ]]; then
+            echo "WebAPI did not become healthy" >&2
+            docker logs "${container}" >&2
+            exit 1
+          fi
+
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' "${address}/")" == 404 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' "${address}/api/status")" == 401 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' \
+            -X POST "${address}/api/auth/login" \
+            -H 'Content-Type: application/json' \
+            -d '{"key":"wrong"}')" == 401 ]]
+          token="$(curl -fsS -X POST "${address}/api/auth/login" \
+            -H 'Content-Type: application/json' \
+            -d "{\"key\":\"${key}\"}" | jq -er '.data.token')"
+          curl -fsS -H "Authorization: Bearer ${token}" "${address}/api/status" \
+            | jq -e '.success == true'
+          echo "Smoke test passed."
+
+      - name: Push the multi-architecture image
+        id: push
+        if: steps.existing.outputs.exists != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            V2RAYN_VERSION=${{ steps.release.outputs.version }}
+            BUILD_TIME=${{ steps.release.outputs.created }}
+            GIT_COMMIT=${{ github.sha }}
+          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify the published manifests
+        if: steps.existing.outputs.exists != 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          PUSH_DOCKERHUB: ${{ steps.targets.outputs.push_dockerhub }}
+        run: |
+          set -euo pipefail
+          check() {
+            local image="$1"
+            for attempt in 1 2 3 4 5; do
+              if docker buildx imagetools inspect "${image}:${VERSION}" >/dev/null 2>&1; then
+                docker buildx imagetools inspect "${image}:${VERSION}" | grep -q 'linux/arm64'
+                echo "OK ${image}:${VERSION}"
+                return 0
+              fi
+              sleep 6
+            done
+            echo "Unable to verify ${image}:${VERSION}" >&2
+            return 1
+          }
+          check "${GHCR_IMAGE}"
+          if [[ "${PUSH_DOCKERHUB}" == "true" ]]; then
+            check "${DOCKERHUB_IMAGE}"
+          fi
+
+      - name: Record the published release
+        if: ${{ !cancelled() && steps.push.outcome == 'success' }}
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          PUSH_DOCKERHUB: ${{ steps.targets.outputs.push_dockerhub }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git pull --rebase origin main
+          checked_at="$(date -u +%FT%TZ)"
+          mkdir -p .workflows
+          images="${GHCR_IMAGE}"
+          if [[ "${PUSH_DOCKERHUB}" == "true" ]]; then
+            images="${images}, ${DOCKERHUB_IMAGE}"
+          fi
+          {
+            echo "# Published v2rayN WebAPI images"
+            echo
+            echo "Updated automatically by the Docker workflow. Latest upstream release:"
+            echo
+            echo "| Upstream version | Published | Image digest | Images |"
+            echo "| --- | --- | --- | --- |"
+            echo "| [${VERSION}](https://github.com/2dust/v2rayN/releases/tag/${VERSION}) | ${checked_at} | \`${DIGEST:-n/a}\` | ${images} |"
+          } > .workflows/last-release.md
+          git add .workflows/last-release.md
+          if git diff --cached --quiet; then
+            echo "No change to record."
+            exit 0
+          fi
+          git commit -m "chore: record published v2rayN ${VERSION} [skip ci]"
+          git push origin HEAD:main
+
+      - name: Skip unchanged scheduled build
+        if: github.event_name == 'schedule' && steps.existing.outputs.exists == 'true'
+        run: echo "v2rayN ${{ steps.release.outputs.version }} is already published; nothing to build."
