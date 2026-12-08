@@ -193,14 +193,17 @@ jobs:
           set -euo pipefail
 
           echo "== binary reports the expected version =="
-          docker run --rm v2rayn-verify:local cat /app/v2rayN.WebAPI.build.json
-          docker run --rm v2rayn-verify:local cat /app/v2rayN.WebAPI.build.json \
+          docker run --rm --entrypoint /usr/bin/cat v2rayn-verify:local \
+            /app/v2rayN.WebAPI.build.json \
             | jq -e --arg v "${VERSION}" '.version == $v'
 
           echo "== bundled cores are present and executable =="
           for core in /app/bin/xray/xray /app/bin/sing_box/sing-box /app/bin/mihomo/mihomo; do
-            docker run --rm v2rayn-verify:local test -x "${core}"
+            docker run --rm --entrypoint /usr/bin/test v2rayn-verify:local -x "${core}"
           done
+
+          echo "== /data is writable by the runtime user =="
+          docker run --rm --entrypoint /usr/bin/touch v2rayn-verify:local /data/.write-probe
 
           echo "== the container refuses to start without a management key =="
           if docker run --rm v2rayn-verify:local >/dev/null 2>&1; then
@@ -324,7 +327,11 @@ jobs:
             exit 0
           fi
           git commit -m "chore: record published v2rayN ${VERSION} [skip ci]"
-          git push origin HEAD:main
+          # The image is already published at this point, so a read-only token
+          # or a protected branch must not turn a successful release red.
+          if ! git push origin HEAD:main; then
+            echo "::warning::Could not push the release record; the image itself was published."
+          fi
 
       - name: Skip unchanged scheduled build
         if: github.event_name == 'schedule' && steps.existing.outputs.exists == 'true'

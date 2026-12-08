@@ -68,6 +68,7 @@ LABEL org.opencontainers.image.title="v2rayN WebAPI" \
       org.opencontainers.image.licenses="GPL-3.0"
 
 COPY healthcheck.sh /usr/local/bin/v2rayn-healthcheck
+RUN chmod 0755 /usr/local/bin/v2rayn-healthcheck
 COPY --from=downloader --chown=10001:10001 /out/ /app/
 
 ENV ASPNETCORE_URLS=http://0.0.0.0:5080 \
@@ -77,6 +78,11 @@ ENV ASPNETCORE_URLS=http://0.0.0.0:5080 \
     V2RAYN_WEB_AUTOSTART=true \
     DOTNET_BUNDLE_EXTRACT_BASE_DIR=/data/.net-bundle \
     DOTNET_RUNNING_IN_CONTAINER=true
+
+# /data must be writable by the runtime user: the single-file bundle extracts
+# itself into /data/.net-bundle on first start. Named volumes inherit this
+# ownership; bind mounts need an explicit chown on the host.
+RUN mkdir -p /data && chown 10001:10001 /data
 
 WORKDIR /app
 USER 10001:10001
