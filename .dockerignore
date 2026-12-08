@@ -4,3 +4,4 @@
 *.md
 LICENSE
 docker-compose.yml
+.env
