@@ -4,4 +4,4 @@ Updated automatically by the Docker workflow. Latest upstream release:
 
 | Upstream version | Published | Image digest | Images |
 | --- | --- | --- | --- |
-| [8.0.3](https://github.com/2dust/v2rayN/releases/tag/8.0.3) | 2026-12-08T04:22:04Z | `sha256:35cfe6821979c19eb49611af54b004e2873301abca650a2c7a292fc3e5e78552` | ghcr.io/dockers-x/v2rayn, czyt/v2rayn |
+| [8.0.4](https://github.com/2dust/v2rayN/releases/tag/8.0.4) | 2026-12-11T15:47:43Z | `sha256:061c1f1213c5242e9b023f7a1516f22825439e6e9d7d31bda7fe89a66a459fd7` | ghcr.io/dockers-x/v2rayn, czyt/v2rayn |
